@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <iostream>
 
 namespace {
@@ -151,9 +152,36 @@ namespace {
         double output;
     };
 
-    // Per-token prices in USD (https://api-docs.deepseek.com/quick_start/pricing)
-    constexpr Prices flash_prices = {0.0028e-6, 0.14e-6, 0.28e-6};
-    constexpr Prices pro_prices = {0.003625e-6, 0.435e-6, 0.87e-6};
+    // Per-token prices in USD (https://api-docs.deepseek.com/quick_start/pricing).
+    // Peak is 01:00 to 04:00 and 06:00 to 10:00 UTC, Monday to Friday; everything else,
+    // weekends included, is off peak and costs half.
+    constexpr Prices flash_off_peak_prices = {0.007e-6, 0.22e-6, 0.66e-6};
+    constexpr Prices flash_peak_prices = {0.014e-6, 0.44e-6, 1.32e-6};
+    constexpr Prices pro_off_peak_prices = {0.022e-6, 0.66e-6, 1.98e-6};
+    constexpr Prices pro_peak_prices = {0.044e-6, 1.32e-6, 3.96e-6};
+
+    // weekday is 0 for Sunday, as tm_wday gives it
+    constexpr bool is_peak(int weekday, int hour) {
+        if (weekday == 0 || weekday == 6) return false;
+        return (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10);
+    }
+
+    bool peak_hour_now() {
+        std::time_t now = std::time(nullptr);
+        std::tm utc {};
+#ifdef _WIN32
+        gmtime_s(&utc, &now);
+#else
+        gmtime_r(&now, &utc);
+#endif
+        return is_peak(utc.tm_wday, utc.tm_hour);
+    }
+
+    const Prices& prices_now(bool fast) {
+        bool peak = peak_hour_now();
+        if (fast) return peak ? flash_peak_prices : flash_off_peak_prices;
+        return peak ? pro_peak_prices : pro_off_peak_prices;
+    }
 
     double usage_cost(const nlohmann::json& resp_json, const Prices& prices) {
         if (!resp_json.contains("usage")) return 0.0;
@@ -168,8 +196,6 @@ namespace {
 } // namespace
 
 std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req, bool fast, const std::string& api_key, bool enable_search) {
-    const Prices& prices = fast ? flash_prices : pro_prices;
-
     req["model"] = fast ? "deepseek-v4-flash" : "deepseek-v4-pro";
     req["stream"] = false;
 
@@ -230,7 +256,7 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
             return std::unexpected("DeepSeek returned no choices:\n```\n" + resp.body_string() + "\n```");
         }
 
-        result.cost += usage_cost(resp_json, prices);
+        result.cost += usage_cost(resp_json, prices_now(fast));
         result.model_version = resp_json.value("model", req["model"].get<std::string>());
 
         const auto& message = resp_json["choices"][0]["message"];
