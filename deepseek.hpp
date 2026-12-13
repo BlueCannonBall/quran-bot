@@ -15,6 +15,7 @@ struct DeepSeekResponse {
     std::string model_version;
     double cost;
     std::vector<Source> sources;
+    nlohmann::json new_messages = nlohmann::json::array();
 };
 
 // Runs a chat completion to conclusion, servicing any web_search tool calls

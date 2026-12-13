@@ -32,8 +32,8 @@ struct Conversation {
     std::chrono::steady_clock::time_point last_used;
 };
 
-constexpr size_t max_conversation_messages = 20; // Ten exchanges
-constexpr size_t max_conversation_bytes = 24'000;
+constexpr size_t max_conversation_messages = 40; // Ten exchanges (including tools)
+constexpr size_t max_conversation_bytes = 48'000;
 constexpr auto conversation_ttl = std::chrono::hours(2);
 
 std::map<ConversationKey, Conversation> conversation_cache;
@@ -45,16 +45,33 @@ ConversationKey conversation_key(const dpp::slashcommand_t& event) {
 
 // Both of these must be called with conversation_mutex held
 
-// Drops the oldest exchanges in pairs, so the history still opens with a user message
+// Drops the oldest exchange completely, so the history still opens with a user message
+// and no orphaned tool or assistant messages are left behind.
 void trim_conversation(json& messages) {
     auto too_long = [&messages] {
         return messages.size() > max_conversation_messages ||
                messages.dump().size() > max_conversation_bytes;
     };
 
-    while (messages.size() > 2 && too_long()) {
-        messages.erase(messages.begin());
-        messages.erase(messages.begin());
+    while (too_long()) {
+        if (messages.empty()) break;
+
+        // Find the start of the next exchange (the next user message after the first)
+        auto next_user_it = messages.end();
+        for (auto it = messages.begin() + 1; it != messages.end(); ++it) {
+            if (it->is_object() && it->value("role", "") == "user") {
+                next_user_it = it;
+                break;
+            }
+        }
+
+        // If there is no second exchange, we can't trim further without deleting the only exchange
+        if (next_user_it == messages.end()) {
+            break;
+        }
+
+        // Erase the entire first exchange
+        messages.erase(messages.begin(), next_user_it);
     }
 }
 
@@ -236,7 +253,7 @@ int main() {
             dpp::slashcommand ask_command("ask", "Ask Qur'an Bot a question about Islam", bot.me.id);
             ask_command.add_option(dpp::command_option(dpp::co_string, "query", "The question being asked", true));
             ask_command.add_option(dpp::command_option(dpp::co_boolean, "ephemeral", "Whether or not the response is private and temporary (false by default)", false));
-            ask_command.add_option(dpp::command_option(dpp::co_boolean, "fast", "Use a faster, cheaper AI model (false by default)", false));
+            ask_command.add_option(dpp::command_option(dpp::co_boolean, "fast", "Use a faster, cheaper AI model (true by default)", false));
             ask_command.set_interaction_contexts({dpp::itc_guild, dpp::itc_bot_dm, dpp::itc_private_channel});
 
             dpp::slashcommand ai_search_command("aisearch", "Search for something in the Holy Qur'an using AI", bot.me.id);
@@ -249,7 +266,7 @@ int main() {
             dpp::slashcommand reply_command("reply", "Continue your conversation with Qur'an Bot", bot.me.id);
             reply_command.add_option(dpp::command_option(dpp::co_string, "query", "The question being asked", true));
             reply_command.add_option(dpp::command_option(dpp::co_boolean, "ephemeral", "Whether or not the response is private and temporary (false by default)", false));
-            reply_command.add_option(dpp::command_option(dpp::co_boolean, "fast", "Use a faster, cheaper AI model (false by default)", false));
+            reply_command.add_option(dpp::command_option(dpp::co_boolean, "fast", "Use a faster, cheaper AI model (true by default)", false));
             reply_command.set_interaction_contexts({dpp::itc_guild, dpp::itc_bot_dm, dpp::itc_private_channel});
 
             bot.global_bulk_command_create({quote_command, search_command, ask_command, reply_command, ai_search_command});
@@ -581,7 +598,7 @@ int main() {
         } else {
             ephemeral = false;
         }
-        bool fast = false;
+        bool fast = true;
         if (std::holds_alternative<bool>(event.get_parameter("fast"))) {
             fast = std::get<bool>(event.get_parameter("fast"));
         }
@@ -622,10 +639,15 @@ int main() {
                 evict_stale_conversations(now);
 
                 auto& conversation = conversation_cache[conversation_key(event)];
-                conversation.messages = {
-                    {{"role", "user"}, {"content", query}},
-                    {{"role", "assistant"}, {"content", answer}}
-                };
+                if (!result->new_messages.empty()) {
+                    conversation.messages = result->new_messages;
+                } else {
+                    conversation.messages = {
+                        {{"role", "user"}, {"content", query}},
+                        {{"role", "assistant"}, {"content", answer}}
+                    };
+                }
+                trim_conversation(conversation.messages);
                 conversation.last_used = now;
             }
             embed.set_description(truncate(answer, embed_description_limit));
@@ -648,7 +670,7 @@ int main() {
         } else {
             ephemeral = false;
         }
-        bool fast = false;
+        bool fast = true;
         if (std::holds_alternative<bool>(event.get_parameter("fast"))) {
             fast = std::get<bool>(event.get_parameter("fast"));
         }
@@ -698,8 +720,12 @@ int main() {
                 std::lock_guard<std::mutex> lock(conversation_mutex);
 
                 auto& conversation = conversation_cache[conversation_key(event)];
-                conversation.messages.push_back({{"role", "user"}, {"content", query}});
-                conversation.messages.push_back({{"role", "assistant"}, {"content", answer}});
+                if (!result->new_messages.empty()) {
+                    conversation.messages.insert(conversation.messages.end(), result->new_messages.begin(), result->new_messages.end());
+                } else {
+                    conversation.messages.push_back({{"role", "user"}, {"content", query}});
+                    conversation.messages.push_back({{"role", "assistant"}, {"content", answer}});
+                }
                 trim_conversation(conversation.messages);
                 conversation.last_used = now;
             }
@@ -747,6 +773,7 @@ int main() {
                     },
                 },
                 {"response_format", {{"type", "json_object"}}},
+                {"thinking", {{"type", "disabled"}}},
             };
 
             auto result = generate_content(req, fast, getenv_string("QURAN_DEEPSEEK_API_KEY"));

@@ -155,8 +155,8 @@ namespace {
     // Per-token prices in USD (https://api-docs.deepseek.com/quick_start/pricing).
     // Peak is 01:00 to 04:00 and 06:00 to 10:00 UTC, Monday to Friday; everything else,
     // weekends included, is off peak and costs half.
-    constexpr Prices flash_off_peak_prices = {0.007e-6, 0.22e-6, 0.66e-6};
-    constexpr Prices flash_peak_prices = {0.014e-6, 0.44e-6, 1.32e-6};
+    constexpr Prices flash_off_peak_prices = {0.003e-6, 0.15e-6, 0.60e-6};
+    constexpr Prices flash_peak_prices = {0.006e-6, 0.30e-6, 1.20e-6};
     constexpr Prices pro_off_peak_prices = {0.022e-6, 0.66e-6, 1.98e-6};
     constexpr Prices pro_peak_prices = {0.044e-6, 1.32e-6, 3.96e-6};
 
@@ -196,8 +196,13 @@ namespace {
 } // namespace
 
 std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req, bool fast, const std::string& api_key, bool enable_search) {
-    req["model"] = fast ? "deepseek-v4-flash" : "deepseek-v4-pro";
+    req["model"] = fast ? "deepseek-flash" : "deepseek-v4-pro";
     req["stream"] = false;
+
+    size_t start_index = 0;
+    if (req.contains("messages") && req["messages"].is_array() && !req["messages"].empty()) {
+        start_index = req["messages"].size() - 1;
+    }
 
     pw::ClientConfig config;
     config.tcp.recv_timeout = std::chrono::seconds(120);
@@ -262,17 +267,23 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
         const auto& message = resp_json["choices"][0]["message"];
         // Servicing tool calls the last round didn't offer would loop forever
         if (tools_offered && message.contains("tool_calls") && message["tool_calls"].is_array() && !message["tool_calls"].empty()) {
-            // Only the fields DeepSeek takes back: reasoning_content is an input to the
-            // beta prefix completion feature, not something an ordinary request accepts
+            // DeepSeek requires reasoning_content to be passed back in assistant messages when tools are used.
             nlohmann::json assistant_message = {
                 {"role", "assistant"},
                 {"tool_calls", message["tool_calls"]},
             };
-            if (message.contains("content") && message["content"].is_string()) {
+            if (message.contains("reasoning_content") && message["reasoning_content"].is_string()) {
+                assistant_message["reasoning_content"] = message["reasoning_content"];
+            }
+            if (message.contains("content") && message["content"].is_string() && !message["content"].get<std::string>().empty()) {
                 // The model often begins answering before it calls a tool, and carries on
                 // where it left off afterwards, so this half of the answer must be kept
+                size_t answer_before = answer.size();
                 append_content(answer, message["content"].get<std::string>());
-                assistant_message["content"] = message["content"];
+                std::string clean = answer.substr(answer_before);
+                if (!clean.empty()) {
+                    assistant_message["content"] = clean;
+                }
             }
             req["messages"].push_back(std::move(assistant_message));
             for (const auto& tool_call : message["tool_calls"]) {
@@ -317,6 +328,7 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
         }
 
         bool leaked = false;
+        size_t answer_before = answer.size();
         if (message.contains("content") && message["content"].is_string()) {
             leaked = append_content(answer, message["content"].get<std::string>());
         }
@@ -335,6 +347,30 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
         std::cerr << "[deepseek] answer after " << (round + 1) << " round(s), "
                   << answer.size() << " bytes:\n"
                   << answer << "\n[deepseek] end of answer" << std::endl;
+
+        bool had_prior_content = false;
+        for (size_t i = start_index + 1; i < req["messages"].size(); ++i) {
+            const auto& m = req["messages"][i];
+            if (m.value("role", "") == "assistant" && m.contains("content") && m["content"].is_string() && !m["content"].get<std::string>().empty()) {
+                had_prior_content = true;
+                break;
+            }
+        }
+
+        std::string round_clean = answer.substr(answer_before);
+        nlohmann::json final_assistant = {
+            {"role", "assistant"},
+            {"content", (had_prior_content && !round_clean.empty()) ? round_clean : answer},
+        };
+        if (message.contains("reasoning_content") && message["reasoning_content"].is_string()) {
+            final_assistant["reasoning_content"] = message["reasoning_content"];
+        }
+        req["messages"].push_back(std::move(final_assistant));
+
+        result.new_messages = nlohmann::json::array();
+        for (size_t i = start_index; i < req["messages"].size(); ++i) {
+            result.new_messages.push_back(req["messages"][i]);
+        }
 
         result.text = std::move(answer);
         return result;
