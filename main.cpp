@@ -614,6 +614,7 @@ int main() {
                         {{"role", "user"}, {"content", query}},
                     },
                 },
+                {"reasoning_effort", "low"},
             };
 
             auto result = generate_content(req, fast, getenv_string("QURAN_DEEPSEEK_API_KEY"), true);
@@ -695,6 +696,7 @@ int main() {
 
             json req = {
                 {"messages", messages},
+                {"reasoning_effort", "low"},
             };
 
             auto result = generate_content(req, fast, getenv_string("QURAN_DEEPSEEK_API_KEY"), true);
