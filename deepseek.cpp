@@ -168,8 +168,9 @@ namespace {
                 }
             }
             answer += paragraph_break(answer);
-            // Subtext, so the line sits quietly under the prose it interrupts
-            answer += "-# Tools called: ";
+            // Subtext only fades the colour inside an embed, so the bold label is what
+            // sets the line apart from the prose it interrupts
+            answer += "-# **Tools called:** ";
             for (size_t i = 0; i < unique_tools.size(); ++i) {
                 if (i > 0) answer += ", ";
                 answer += unique_tools[i];
