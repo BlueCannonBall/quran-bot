@@ -91,6 +91,17 @@ namespace {
         },
     };
 
+    // Whatever paragraph break the trailing newlines in text already amount to,
+    // completed to a blank line; newlines are counted through trailing spaces too
+    std::string paragraph_break(const std::string& text) {
+        size_t newlines = 0;
+        for (size_t i = text.size(); i > 0 && std::isspace((unsigned char) text[i - 1]); --i) {
+            if (text[i - 1] == '\n') ++newlines;
+        }
+        if (newlines >= 2) return {};
+        return newlines == 1 ? "\n" : "\n\n";
+    }
+
     // A tool call can split the answer between two messages that carry no whitespace at
     // the join: one ends "...before writing." and the next starts "## The Method".
     // Joining them directly puts the heading on the previous line, where it is not a heading.
@@ -105,31 +116,25 @@ namespace {
                            segment.compare(first, 3, "---") == 0 ||
                            ((next == '-' || next == '*' || next == '+') &&
                             first + 1 < segment.size() && std::isspace((unsigned char) segment[first + 1]));
-        if (block_start) {
-            size_t newlines = 0;
-            for (size_t i = answer.size(); i > 0 && std::isspace((unsigned char) answer[i - 1]); --i) {
-                if (answer[i - 1] == '\n') ++newlines;
-            }
-            if (newlines >= 2) return {};
-            return newlines == 1 ? "\n" : "\n\n";
-        }
+        if (block_start) return paragraph_break(answer);
 
         // Otherwise the boundary is already spaced, or the model is carrying a sentence
         // across the tool call and a space is all that is missing
         if (first > 0 || std::isspace((unsigned char) answer.back())) return {};
-        char last = answer.back();
-        if ((last == '.' || last == '!' || last == '?') &&
-            (std::isupper((unsigned char) next) || std::isdigit((unsigned char) next))) {
-            return "\n\n";
-        }
         return " ";
     }
 
-    // The model occasionally writes a tool call out as literal markup in its content rather
-    // than returning it in tool_calls. The cause is not understood, so this only keeps the
-    // markup away from the reader and puts the offending text in the log to be diagnosed.
+    // Appends one piece of the model-written answer to the displayed answer and returns
+    // the piece itself in fragment, with nothing added at the join, for the stored
+    // conversation. When tools were called since the previous piece, the displayed
+    // answer gets a paragraph break and a line naming them either side of the join:
+    // without it the reader sees the model stop mid-thought and resume elsewhere.
+    // The model occasionally writes a tool call out as literal markup in its content
+    // rather than returning it in tool_calls; that markup is stripped here and logged.
     // Returns whether anything was stripped.
-    bool append_content(std::string& answer, const std::string& content) {
+    bool append_content(std::string& answer, const std::string& content, std::string& fragment,
+                        const std::vector<std::string>& tools_called) {
+        fragment.clear();
         // Only the bracketed token is markup. The bare word in prose is not, so an answer
         // that happens to discuss the format is left alone.
         size_t cut = std::string::npos;
@@ -143,22 +148,37 @@ namespace {
             }
         }
 
-        if (cut == std::string::npos) {
-            answer += join_separator(answer, content);
-            answer += content;
-            return false;
+        std::string segment = cut == std::string::npos ? content : content.substr(0, cut);
+        if (cut != std::string::npos) {
+            std::cerr << "[deepseek] tool call markup leaked into content, stripping it:\n"
+                      << content << std::endl;
+            while (!segment.empty() && std::isspace((unsigned char) segment.back())) {
+                segment.pop_back();
+            }
         }
 
-        std::cerr << "[deepseek] tool call markup leaked into content, stripping it:\n"
-                  << content << std::endl;
+        fragment = segment;
+        if (segment.empty()) return cut != std::string::npos;
 
-        std::string segment = content.substr(0, cut);
-        answer += join_separator(answer, segment);
-        answer.append(segment);
-        while (!answer.empty() && std::isspace((unsigned char) answer.back())) {
-            answer.pop_back();
+        if (!answer.empty() && !tools_called.empty()) {
+            std::vector<std::string> unique_tools;
+            for (const auto& tool : tools_called) {
+                if (std::find(unique_tools.begin(), unique_tools.end(), tool) == unique_tools.end()) {
+                    unique_tools.push_back(tool);
+                }
+            }
+            answer += paragraph_break(answer);
+            answer += "[Tools called: ";
+            for (size_t i = 0; i < unique_tools.size(); ++i) {
+                if (i > 0) answer += ", ";
+                answer += unique_tools[i];
+            }
+            answer += "]\n\n";
+        } else {
+            answer += join_separator(answer, segment);
         }
-        return true;
+        answer += segment;
+        return cut != std::string::npos;
     }
 
     // The model writes these arguments, so a wrong type is its mistake to absorb, not
@@ -250,6 +270,10 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
     // Built up across rounds, since an answer may be written in pieces either side of a
     // tool call rather than all at once in the final message
     std::string answer;
+    // The same pieces joined without the tool-call lines, for the stored conversation:
+    // those lines are this harness talking to the reader, not the model talking to itself
+    std::string history_answer;
+    std::vector<std::string> tools_since_fragment;
     bool answer_forced = false;
     for (int round = 0;; ++round) {
         // Searching is offered until the last round, which must produce an answer. The tool
@@ -315,11 +339,13 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
             if (message.contains("content") && message["content"].is_string() && !message["content"].get<std::string>().empty()) {
                 // The model often begins answering before it calls a tool, and carries on
                 // where it left off afterwards, so this half of the answer must be kept
-                size_t answer_before = answer.size();
-                append_content(answer, message["content"].get<std::string>());
-                std::string clean = answer.substr(answer_before);
-                if (!clean.empty()) {
-                    assistant_message["content"] = clean;
+                std::string fragment;
+                append_content(answer, message["content"].get<std::string>(), fragment, tools_since_fragment);
+                if (!fragment.empty()) {
+                    history_answer += join_separator(history_answer, fragment);
+                    history_answer += fragment;
+                    tools_since_fragment.clear();
+                    assistant_message["content"] = fragment;
                 }
             }
             req["messages"].push_back(std::move(assistant_message));
@@ -335,6 +361,7 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
                         // Leave the arguments empty, which each tool reports in its own way
                     }
                 }
+                tools_since_fragment.push_back(name.empty() ? "unknown" : name);
 
                 std::string content;
                 if (name == "quote_quran") {
@@ -371,9 +398,14 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
         }
 
         bool leaked = false;
-        size_t answer_before = answer.size();
+        std::string fragment;
         if (message.contains("content") && message["content"].is_string()) {
-            leaked = append_content(answer, message["content"].get<std::string>());
+            leaked = append_content(answer, message["content"].get<std::string>(), fragment, tools_since_fragment);
+        }
+        if (!fragment.empty()) {
+            history_answer += join_separator(history_answer, fragment);
+            history_answer += fragment;
+            tools_since_fragment.clear();
         }
 
         // One more round, with the tool forbidden rather than absent, to finish in prose
@@ -400,10 +432,9 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
             }
         }
 
-        std::string round_clean = answer.substr(answer_before);
         nlohmann::json final_assistant = {
             {"role", "assistant"},
-            {"content", (had_prior_content && !round_clean.empty()) ? round_clean : answer},
+            {"content", (had_prior_content && !fragment.empty()) ? fragment : history_answer},
         };
         if (message.contains("reasoning_content") && message["reasoning_content"].is_string()) {
             final_assistant["reasoning_content"] = message["reasoning_content"];
