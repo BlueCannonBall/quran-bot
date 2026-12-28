@@ -343,7 +343,7 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
                         int_argument(arguments, "last_ayah"));
                 } else if (name == "search_quran") {
                     content = search_quran_text(string_argument(arguments, "pattern"));
-                } else {
+                } else if (name == "web_search") {
                     auto search_results = web_search(string_argument(arguments, "query"));
                     for (const auto& search_result : search_results.results) {
                         if (std::none_of(result.sources.begin(), result.sources.end(), [&search_result](const Source& source) {
@@ -353,6 +353,12 @@ std::expected<DeepSeekResponse, std::string> generate_content(nlohmann::json req
                         }
                     }
                     content = format_search_results(search_results);
+                } else {
+                    // Any other name is a tool this bot does not offer. Say so, so the
+                    // model can correct itself next round instead of being handed web
+                    // results for a query it never wrote.
+                    content = "Unknown tool '" + name + "'. The available tools are quote_quran, "
+                              "search_quran, and web_search. Call one of those, or answer without tools.";
                 }
 
                 req["messages"].push_back({
