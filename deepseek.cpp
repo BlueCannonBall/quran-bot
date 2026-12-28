@@ -91,6 +91,40 @@ namespace {
         },
     };
 
+    // A tool call can split the answer between two messages that carry no whitespace at
+    // the join: one ends "...before writing." and the next starts "## The Method".
+    // Joining them directly puts the heading on the previous line, where it is not a heading.
+    std::string join_separator(const std::string& answer, const std::string& segment) {
+        if (answer.empty() || segment.empty()) return {};
+
+        size_t first = segment.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return {};
+        char next = segment[first];
+
+        bool block_start = next == '#' || next == '>' || segment.compare(first, 3, "```") == 0 ||
+                           segment.compare(first, 3, "---") == 0 ||
+                           ((next == '-' || next == '*' || next == '+') &&
+                            first + 1 < segment.size() && std::isspace((unsigned char) segment[first + 1]));
+        if (block_start) {
+            size_t newlines = 0;
+            for (size_t i = answer.size(); i > 0 && std::isspace((unsigned char) answer[i - 1]); --i) {
+                if (answer[i - 1] == '\n') ++newlines;
+            }
+            if (newlines >= 2) return {};
+            return newlines == 1 ? "\n" : "\n\n";
+        }
+
+        // Otherwise the boundary is already spaced, or the model is carrying a sentence
+        // across the tool call and a space is all that is missing
+        if (first > 0 || std::isspace((unsigned char) answer.back())) return {};
+        char last = answer.back();
+        if ((last == '.' || last == '!' || last == '?') &&
+            (std::isupper((unsigned char) next) || std::isdigit((unsigned char) next))) {
+            return "\n\n";
+        }
+        return " ";
+    }
+
     // The model occasionally writes a tool call out as literal markup in its content rather
     // than returning it in tool_calls. The cause is not understood, so this only keeps the
     // markup away from the reader and puts the offending text in the log to be diagnosed.
@@ -110,6 +144,7 @@ namespace {
         }
 
         if (cut == std::string::npos) {
+            answer += join_separator(answer, content);
             answer += content;
             return false;
         }
@@ -117,7 +152,9 @@ namespace {
         std::cerr << "[deepseek] tool call markup leaked into content, stripping it:\n"
                   << content << std::endl;
 
-        answer.append(content, 0, cut);
+        std::string segment = content.substr(0, cut);
+        answer += join_separator(answer, segment);
+        answer.append(segment);
         while (!answer.empty() && std::isspace((unsigned char) answer.back())) {
             answer.pop_back();
         }
